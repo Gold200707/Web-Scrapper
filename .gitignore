@@ -1,0 +1,13 @@
+﻿# Secrets & environment
+.env
+backend/.env
+
+# Python cache & virtual envs
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Playwright / browser profiles
+backend/playwright_chrome_profile/
+backend/playwright_ebay_profile/
