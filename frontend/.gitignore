@@ -45,3 +45,15 @@ playwright_chrome_profile/
 backend/playwright_chrome_profile/
 backend/playwright_chrome_profile/
 backend/playwright_ebay_profile/
+
+# Secrets & environment
+.env
+backend/.env
+
+# Python cache
+__pycache__/
+*.py[cod]
+
+# Playwright / browser profiles
+backend/playwright_chrome_profile/
+backend/playwright_ebay_profile/
