@@ -59,7 +59,7 @@ export const api = {
     if (!res.ok) throw new Error("Erro ao buscar produtos");
     
     const data: SearchAggregatorResponse = await res.json();
-    return data.items || []; // Retorna apenas a lista de itens da resposta estruturada[cite: 5]
+    return data.items || []; // Retorna apenas a lista de itens da resposta estruturada
   },
 
   // Deleta/limpa a base de produtos
