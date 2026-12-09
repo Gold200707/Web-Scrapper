@@ -17,9 +17,21 @@ const normalizePrice = (rawPrice: number | string): number => {
   return num;
 };
 
-const convertToBrl = (price: number, currency?: string): number => {
+const resolveCurrency = (product: ScrapedProduct): string => {
+  const explicit = product.currency?.trim().toUpperCase();
+  if (explicit) return explicit;
+
+  if (product.platform?.trim().toLowerCase() === "ebay") {
+    return "USD";
+  }
+
+  return "BRL";
+};
+
+const convertToBrl = (price: number, product: ScrapedProduct): number => {
   if (!Number.isFinite(price) || price <= 0) return 0;
-  if (currency?.toUpperCase() === "USD") {
+  const currency = resolveCurrency(product);
+  if (currency === "USD") {
     return price * USD_TO_BRL_RATE;
   }
   return price;
@@ -68,7 +80,7 @@ export default function ProductsExplorer() {
   const filteredAndSortedProducts = useMemo(() => {
     const withBrlPrice = products.map((product) => ({
       product,
-      brlPrice: convertToBrl(product.price, product.currency),
+      brlPrice: convertToBrl(product.price, product),
     }));
 
     let result = withBrlPrice;
@@ -220,7 +232,7 @@ export default function ProductsExplorer() {
         ) : (
           <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-6">
             {filteredAndSortedProducts.map(({ product, brlPrice }) => {
-              const isUsd = product.currency?.toUpperCase() === "USD";
+              const isUsd = resolveCurrency(product) === "USD";
 
               return (
                 <div
