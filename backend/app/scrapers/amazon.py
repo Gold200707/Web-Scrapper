@@ -14,12 +14,42 @@ class AmazonScraper(BaseScraper):
         super().__init__(platform_name="Amazon")
         self.base_url = "https://www.amazon.com.br"
 
+    def _extract_current_price(self, card: BeautifulSoup) -> Optional[float]:
+        """Extrai o preço atual/promocional evitando preços riscados ('de' / base)."""
+        price_elem = card.select_one(
+            "span.a-price:not([data-a-strike='true']):not(.a-text-price) span.a-offscreen"
+        ) or card.select_one("span.a-price span.a-offscreen")
+
+        if not price_elem:
+            return None
+
+        price_str = price_elem.get_text(strip=True)
+        price_match = re.search(r'(?:R\$\s*)?([\d\.]+,\d{2})', price_str)
+        if not price_match:
+            price_match = re.search(r'R\$\s*([\d\.,]+)', price_str)
+
+        if not price_match:
+            return None
+
+        raw_p = price_match.group(1)
+        clean_str = raw_p.replace('.', '').replace(',', '.')
+
+        try:
+            price = float(clean_str)
+        except ValueError:
+            return None
+
+        if price < 20.0:
+            return None
+
+        return price
+
     def _scrape_sync(self, query: str, category: CategoryEnum, limit: Optional[int]) -> List[ScrapedProduct]:
         products: List[ScrapedProduct] = []
         max_items = limit if (limit and limit > 0) else float("inf")
         page_num = 1
         seen_ids = set()
-        
+
         headers = {
             "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
             "accept-language": "pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7",
@@ -30,9 +60,9 @@ class AmazonScraper(BaseScraper):
             while len(products) < max_items:
                 search_url = f"https://www.amazon.com.br/s?k={query.replace(' ', '+')}&page={page_num}"
                 print(f"[Amazon CurlCffi] Acessando página {page_num}: {search_url}")
-                
+
                 response = requests.get(search_url, headers=headers, impersonate="chrome124", timeout=20)
-                
+
                 if response.status_code != 200:
                     print(f"[Amazon CurlCffi] Status {response.status_code} na página {page_num}. Fim da paginação.")
                     break
@@ -57,7 +87,7 @@ class AmazonScraper(BaseScraper):
                         link_elem = card.select_one("h2 a.a-link-normal, a.a-link-normal.s-no-outline")
                         if not link_elem or not link_elem.get("href"):
                             continue
-                        
+
                         href = link_elem["href"]
                         product_url = href if href.startswith("http") else f"{self.base_url}{href}"
 
@@ -66,32 +96,10 @@ class AmazonScraper(BaseScraper):
                             continue
                         seen_ids.add(ext_id)
 
-                        # --- CORREÇÃO DE PREÇO BLINDADA ---
-                        price_elem = card.select_one("span.a-price span.a-offscreen")
-                        if not price_elem:
-                            continue
-                        
-                        price_str = price_elem.get_text(strip=True)
-                        price_match = re.search(r'(?:R\$\s*)?([\d\.]+,\d{2})', price_str)
-                        if not price_match:
-                            price_match = re.search(r'R\$\s*([\d\.,]+)', price_str)
-
-                        if not price_match:
+                        price = self._extract_current_price(card)
+                        if price is None:
                             continue
 
-                        raw_p = price_match.group(1)
-                        clean_str = raw_p.replace('.', '').replace(',', '.')
-
-                        try:
-                            price = float(clean_str)
-                        except ValueError:
-                            continue
-
-                        # Filtro de segurança contra valores irreais
-                        if price < 20.0:
-                            continue
-
-                        # --- CORREÇÃO DE IMAGEM ROBUSTA ---
                         img_elem = card.select_one("img.s-image")
                         image_url = ""
                         if img_elem:

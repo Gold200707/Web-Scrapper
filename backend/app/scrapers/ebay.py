@@ -2,7 +2,7 @@ import asyncio
 import base64
 import os
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 
@@ -59,6 +59,61 @@ class EbayScraper(BaseScraper):
         self._access_token = token
         self._token_expires_at = now + expires_in
         return token
+
+    def _parse_positive_float(self, raw_val: Any) -> Optional[float]:
+        if raw_val is None or isinstance(raw_val, bool):
+            return None
+        try:
+            val = float(raw_val)
+        except (TypeError, ValueError):
+            return None
+        return val if val > 0 else None
+
+    def _extract_effective_price(self, item: Dict[str, Any]) -> Tuple[Optional[float], str]:
+        """
+        Retorna (preco_efetivo, moeda), priorizando o preço promocional/vigente
+        e evitando usar preço base/cheio como valor principal.
+        """
+        price_obj = item.get("price") or {}
+        marketing_obj = item.get("marketingPrice") or {}
+        original_price_obj = marketing_obj.get("originalPrice") or {}
+
+        base_price = self._parse_positive_float(price_obj.get("value"))
+        original_price = self._parse_positive_float(original_price_obj.get("value"))
+
+        promo_price: Optional[float] = None
+        promo_currency: Optional[str] = None
+
+        for promo_field in ("price", "discountedPrice"):
+            candidate = marketing_obj.get(promo_field)
+            if isinstance(candidate, dict):
+                val = self._parse_positive_float(candidate.get("value"))
+                if val is not None:
+                    promo_price = val
+                    promo_currency = str(candidate.get("currency") or "").strip()
+                    break
+
+        # Se houver preço promocional explícito, prioriza ele; caso contrário, usa price
+        effective_price = promo_price if promo_price is not None else base_price
+
+        # Proteção: se o valor escolhido coincidir com originalPrice e existir base_price menor, usa base_price
+        if (
+            effective_price is not None
+            and original_price is not None
+            and effective_price == original_price
+            and base_price is not None
+            and base_price < original_price
+        ):
+            effective_price = base_price
+
+        currency = (
+            promo_currency
+            or str(price_obj.get("currency") or "").strip()
+            or str(original_price_obj.get("currency") or "").strip()
+            or "USD"
+        )
+
+        return effective_price, currency
 
     def _map_condition(self, item: Dict[str, Any]) -> ConditionEnum:
         cond_id = str(item.get("conditionId") or "").strip()
@@ -135,20 +190,14 @@ class EbayScraper(BaseScraper):
                     item_id = str(item.get("itemId") or "").strip()
                     title = str(item.get("title") or "").strip()
                     product_url = str(item.get("itemWebUrl") or "").strip()
-                    price_obj = item.get("price") or {}
 
                     if not item_id or item_id in seen_ids or not title or not product_url:
                         continue
 
-                    try:
-                        price = float(price_obj.get("value"))
-                    except (TypeError, ValueError):
+                    price, currency = self._extract_effective_price(item)
+                    if price is None or price <= 0:
                         continue
 
-                    if price <= 0:
-                        continue
-
-                    currency = str(price_obj.get("currency") or "USD").strip()
                     image_url = self._extract_image_url(item)
                     condition = self._map_condition(item)
 

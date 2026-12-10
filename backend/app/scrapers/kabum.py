@@ -1,18 +1,73 @@
+import asyncio
 import json
 import re
-import asyncio
 from typing import List, Optional
+
 from bs4 import BeautifulSoup
 from playwright.sync_api import sync_playwright
 
-from app.schemas.product import ScrapedProduct, CategoryEnum, ConditionEnum
-from app.scrapers.base import BaseScraper
 from app.core.resilience import with_resilience
+from app.schemas.product import CategoryEnum, ConditionEnum, ScrapedProduct
+from app.scrapers.base import BaseScraper
 
 
 class KabumScraper(BaseScraper):
     def __init__(self):
         super().__init__(platform_name="KaBuM!")
+
+    def _parse_brl_price(self, text: str) -> Optional[float]:
+        if not text:
+            return None
+        match = re.search(r'(?:R\$\s*)?([\d\.]+,\d{2})', text)
+        if not match:
+            match = re.search(r'R\$\s*([\d\.,]+)', text)
+        if not match:
+            return None
+
+        raw_p = match.group(1)
+        clean_str = raw_p.replace('.', '').replace(',', '.')
+        try:
+            val = float(clean_str)
+        except ValueError:
+            return None
+        return val if val >= 20.0 else None
+
+    def _extract_json_effective_price(self, prod: dict) -> Optional[float]:
+        """Prioriza preço promocional/com desconto em relação ao preço base."""
+        candidates = [
+            prod.get("priceWithDiscount"),
+            prod.get("offerPrice"),
+            prod.get("price"),
+        ]
+        for raw in candidates:
+            if raw is None or isinstance(raw, bool):
+                continue
+            try:
+                val = float(raw)
+            except (TypeError, ValueError):
+                continue
+            if val >= 20.0:
+                return val
+        return None
+
+    def _extract_card_effective_price(self, card: BeautifulSoup) -> Optional[float]:
+        """Extrai o preço atual/promocional no card HTML evitando confundir com preço 'de'."""
+        promo_selectors = [
+            "[class*='priceCard']",
+            "[class*='discountPrice']",
+            "[class*='finalPrice']",
+            "[class*='pixPrice']",
+        ]
+        for sel in promo_selectors:
+            for el in card.select(sel):
+                classes_str = " ".join(el.get("class") or []).lower()
+                if "old" in classes_str or "line-through" in classes_str or "original" in classes_str:
+                    continue
+                parsed = self._parse_brl_price(el.get_text(" ", strip=True))
+                if parsed is not None:
+                    return parsed
+
+        return self._parse_brl_price(card.get_text(" ", strip=True))
 
     def _scrape_sync(self, query: str, category: CategoryEnum, limit: Optional[int]) -> List[ScrapedProduct]:
         products: List[ScrapedProduct] = []
@@ -36,7 +91,7 @@ class KabumScraper(BaseScraper):
                 while len(products) < max_items:
                     url = f"https://www.kabum.com.br/busca/{query.replace(' ', '-')}?page_number={page_num}&page_size=100"
                     print(f"[KaBuM Playwright] Acessando página {page_num}: {url}")
-                    
+
                     page.goto(url, wait_until="domcontentloaded", timeout=30000)
                     page.wait_for_timeout(2000)
 
@@ -49,8 +104,14 @@ class KabumScraper(BaseScraper):
                     if next_data_script and next_data_script.string:
                         try:
                             raw_json = json.loads(next_data_script.string)
-                            catalog_products = raw_json.get("props", {}).get("pageProps", {}).get("data", {}).get("catalogServer", {}).get("data", [])
-                            
+                            catalog_products = (
+                                raw_json.get("props", {})
+                                .get("pageProps", {})
+                                .get("data", {})
+                                .get("catalogServer", {})
+                                .get("data", [])
+                            )
+
                             for prod in catalog_products:
                                 if len(products) >= max_items:
                                     break
@@ -60,14 +121,13 @@ class KabumScraper(BaseScraper):
                                         continue
 
                                     name = prod.get("name", "Sem título")
-                                    price = float(prod.get("priceWithDiscount", prod.get("price", 0.0)))
-                                    
-                                    if price < 20.0:
+                                    price = self._extract_json_effective_price(prod)
+                                    if price is None:
                                         continue
 
                                     slug = prod.get("friendlyUrl", "")
                                     product_url = f"https://www.kabum.com.br/produto/{ext_id}/{slug}" if ext_id else url
-                                    
+
                                     image_url = prod.get("image", "")
                                     if image_url.startswith("//"):
                                         image_url = "https:" + image_url
@@ -78,6 +138,7 @@ class KabumScraper(BaseScraper):
                                             external_id=ext_id,
                                             title=name,
                                             price=price,
+                                            currency="BRL",
                                             platform=self.platform_name,
                                             condition=ConditionEnum.NEW,
                                             category=category,
@@ -94,7 +155,9 @@ class KabumScraper(BaseScraper):
 
                     # 2. Fallback HTML
                     if page_added == 0:
-                        cards = soup.find_all("article", class_=re.compile(r'productCard', re.I)) or soup.find_all("div", class_=re.compile(r'productCard', re.I))
+                        cards = soup.find_all("article", class_=re.compile(r'productCard', re.I)) or soup.find_all(
+                            "div", class_=re.compile(r'productCard', re.I)
+                        )
                         for card in cards:
                             if len(products) >= max_items:
                                 break
@@ -102,7 +165,7 @@ class KabumScraper(BaseScraper):
                                 link_tag = card.find("a", href=True)
                                 if not link_tag:
                                     continue
-                                
+
                                 product_url = link_tag["href"]
                                 if not product_url.startswith("http"):
                                     product_url = f"https://www.kabum.com.br{product_url}"
@@ -116,23 +179,8 @@ class KabumScraper(BaseScraper):
                                 title_tag = card.find("span", class_=re.compile(r'nameCard', re.I)) or card.find("h2")
                                 title = title_tag.text.strip() if title_tag else "Sem título"
 
-                                price_tag = card.find("span", class_=re.compile(r'priceCard', re.I))
-                                price = 0.0
-                                if price_tag:
-                                    price_text = price_tag.text.strip()
-                                    price_match = re.search(r'(?:R\$\s*)?([\d\.]+,\d{2})', price_text)
-                                    if not price_match:
-                                        price_match = re.search(r'R\$\s*([\d\.,]+)', price_text)
-                                    
-                                    if price_match:
-                                        raw_p = price_match.group(1)
-                                        clean_str = raw_p.replace('.', '').replace(',', '.')
-                                        try:
-                                            price = float(clean_str)
-                                        except ValueError:
-                                            price = 0.0
-
-                                if price < 20.0:
+                                price = self._extract_card_effective_price(card)
+                                if price is None:
                                     continue
 
                                 img_tag = card.find("img")
@@ -156,6 +204,7 @@ class KabumScraper(BaseScraper):
                                         external_id=str(external_id),
                                         title=title,
                                         price=price,
+                                        currency="BRL",
                                         platform=self.platform_name,
                                         condition=ConditionEnum.NEW,
                                         category=category,

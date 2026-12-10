@@ -15,19 +15,31 @@ class PichauScraper(BaseScraper):
         super().__init__(platform_name="Pichau")
 
     def _clean_price(self, text: str) -> float:
-        """Extrai e converte estritamente o preço real do produto, ignorando parcelas."""
+        """Extrai o preço promocional/vigente do produto, ignorando parcelas e preços base."""
         if not text:
             return 0.0
 
-        clean_text = re.sub(r'\d+x\s*(?:de)?', '', text, flags=re.I)
-        matches = re.findall(r'(?:R\$\s*)?([\d\.]+,\d{2})', clean_text)
+        # Remove parcelas (ex.: "10x de R$ 150,00" ou "12x sem juros")
+        clean_text = re.sub(r'\d+\s*x\s*(?:de\s*)?(?:R\$\s*)?[\d\.]+(?:,\d{2})?', ' ', text, flags=re.I)
+
+        # Remove trechos explícitos de preço base/cheio ("de R$ X") quando seguidos de outro valor
+        without_base_price = re.sub(
+            r'\bde\s+R\$\s*[\d\.]+(?:,\d{2})?(?=\s*(?:por|à\s*vista|pix|R\$))',
+            ' ',
+            clean_text,
+            flags=re.I,
+        )
+
+        target_text = without_base_price if re.search(r'R\$\s*[\d\.]+,\d{2}', without_base_price) else clean_text
+
+        matches = re.findall(r'(?:R\$\s*)?([\d\.]+,\d{2})', target_text)
         if not matches:
-            matches = re.findall(r'R\$\s*([\d\.,]+)', clean_text)
+            matches = re.findall(r'R\$\s*([\d\.,]+)', target_text)
 
         if not matches:
             return 0.0
 
-        valid_prices = []
+        valid_prices: List[float] = []
         for m in matches:
             val_str = m.replace('.', '').replace(',', '.')
             try:
@@ -37,7 +49,8 @@ class PichauScraper(BaseScraper):
             except ValueError:
                 continue
 
-        return max(valid_prices) if valid_prices else 0.0
+        # Prioriza o menor valor válido acima de R$ 100 (preço promocional/à vista frente ao preço base)
+        return min(valid_prices) if valid_prices else 0.0
 
     def _scrape_sync(self, query: str, category: CategoryEnum, limit: Optional[int]) -> List[ScrapedProduct]:
         products: List[ScrapedProduct] = []
@@ -67,8 +80,7 @@ class PichauScraper(BaseScraper):
                 launch_kwargs["executable_path"] = chrome_executable
 
             browser = p.chromium.launch(**launch_kwargs)
-            
-            # O viewport é configurado corretamente aqui no new_context
+
             context = browser.new_context(
                 user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
                 locale="pt-BR",
@@ -80,7 +92,7 @@ class PichauScraper(BaseScraper):
                 while len(products) < max_items:
                     search_url = f"https://www.pichau.com.br/search?q={query.replace(' ', '%20')}&page={page_num}"
                     print(f"[Pichau Chrome Playwright] Acessando página {page_num}: {search_url}")
-                    
+
                     page.goto(search_url, wait_until="domcontentloaded", timeout=40000)
                     page.wait_for_timeout(3000)
 
@@ -89,7 +101,7 @@ class PichauScraper(BaseScraper):
 
                     content = page.content()
                     soup = BeautifulSoup(content, "html.parser")
-                    
+
                     cards = soup.select("a[href*='/']")
                     page_added = 0
 
@@ -142,6 +154,7 @@ class PichauScraper(BaseScraper):
                                 external_id=str(ext_id),
                                 title=title,
                                 price=price,
+                                currency="BRL",
                                 platform=self.platform_name,
                                 condition=ConditionEnum.NEW,
                                 category=category,

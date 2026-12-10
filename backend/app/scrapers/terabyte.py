@@ -1,23 +1,60 @@
-import json
-import re
 import asyncio
+import re
 from typing import List, Optional
+
 from bs4 import BeautifulSoup
 from curl_cffi import requests
 
-from app.schemas.product import ScrapedProduct, CategoryEnum, ConditionEnum
-from app.scrapers.base import BaseScraper
 from app.core.resilience import with_resilience
+from app.schemas.product import CategoryEnum, ConditionEnum, ScrapedProduct
+from app.scrapers.base import BaseScraper
 
 
 class TerabyteScraper(BaseScraper):
     def __init__(self):
         super().__init__(platform_name="Terabyte")
 
+    def _parse_brl_price(self, text: str) -> Optional[float]:
+        if not text:
+            return None
+        match = re.search(r"(?:R\$\s*)?([\d\.]+,\d{2})", text)
+        if not match:
+            match = re.search(r"R\$\s*([\d\.,]+)", text)
+        if not match:
+            return None
+
+        raw_p = match.group(1)
+        clean_str = raw_p.replace(".", "").replace(",", ".")
+        try:
+            val = float(clean_str)
+        except ValueError:
+            return None
+        return val if val >= 20.0 else None
+
+    def _extract_current_price(self, card: BeautifulSoup) -> Optional[float]:
+        """Extrai o preço promocional/atual evitando preços riscados ou de tabela."""
+        price_tag = card.select_one(".val-box, .price, div[class*='price'], span[class*='price']")
+        if price_tag:
+            # Remove trechos explicitamente riscados ou de preço anterior antes de ler o valor
+            for struck in price_tag.select("s, del, strike, [class*='old'], [class*='strike'], [class*='previous']"):
+                struck.decompose()
+            parsed = self._parse_brl_price(price_tag.get_text(" ", strip=True))
+            if parsed is not None:
+                return parsed
+
+        card_text = card.get_text(" ", strip=True)
+        sanitized = re.sub(
+            r"\b(?:de|antes)\s*R\$\s*[\d\.]+(?:,\d{2})?(?=\s*(?:por|à\s*vista|pix|R\$))",
+            " ",
+            card_text,
+            flags=re.I,
+        )
+        return self._parse_brl_price(sanitized) or self._parse_brl_price(card_text)
+
     def _scrape_sync(self, query: str, category: CategoryEnum, limit: Optional[int]) -> List[ScrapedProduct]:
         products: List[ScrapedProduct] = []
         max_items = limit if (limit and limit > 0) else float("inf")
-        encoded_query = query.replace(' ', '+')
+        encoded_query = query.replace(" ", "+")
         seen_ids = set()
 
         headers = {
@@ -43,12 +80,12 @@ class TerabyteScraper(BaseScraper):
 
                 url = f"https://www.terabyteshop.com.br/busca?str={encoded_query}&p={page_num}"
                 print(f"[Terabyte CurlCffi] Acessando página {page_num}: {url}")
-                
+
                 response = requests.get(
                     url,
                     headers=headers,
                     impersonate="chrome124",
-                    timeout=20
+                    timeout=20,
                 )
 
                 if response.status_code != 200:
@@ -57,21 +94,19 @@ class TerabyteScraper(BaseScraper):
 
                 content = response.text
                 soup = BeautifulSoup(content, "html.parser")
-                
+
                 initial_count = len(products)
 
-                # Seleção dos cards de produtos na Terabyte
                 cards = soup.select(".p-item") or soup.select(".product-item") or soup.select("div[class*='item']")
 
                 for card in cards:
                     if len(products) >= max_items:
                         break
 
-                    # Encontrar link e título
                     link_tag = card.find("a", href=True)
                     if not link_tag:
                         continue
-                    
+
                     product_url = link_tag.get("href", "")
                     if not product_url or "produto" not in product_url:
                         continue
@@ -79,7 +114,7 @@ class TerabyteScraper(BaseScraper):
                     if not product_url.startswith("http"):
                         product_url = f"https://www.terabyteshop.com.br{product_url}"
 
-                    title_tag = card.find(["a", "h2", "h3"], class_=re.compile(r'title|name', re.I)) or card.find("img", alt=True)
+                    title_tag = card.find(["a", "h2", "h3"], class_=re.compile(r"title|name", re.I)) or card.find("img", alt=True)
                     title = ""
                     if title_tag:
                         title = title_tag.text.strip() or title_tag.get("alt", "").strip()
@@ -87,30 +122,8 @@ class TerabyteScraper(BaseScraper):
                     if not title:
                         continue
 
-                    # --- CORREÇÃO DE PREÇO BLINDADA ---
-                    # Tenta procurar a tag específica de preço da Terabyte para evitar apanhar valores errados/parcelas
-                    price_tag = card.select_one(".val-box, .price, div[class*='price'], span[class*='price']")
-                    price_text = price_tag.get_text(separator=" ", strip=True) if price_tag else card.get_text(separator=" ", strip=True)
-                    
-                    # Procura padrões monetários válidos (ex: R$ 1.799,99 ou 1799,99)
-                    price_match = re.search(r'(?:R\$\s*)?([\d\.]+,\d{2})', price_text)
-                    if not price_match:
-                        price_match = re.search(r'R\$\s*([\d\.,]+)', price_text)
-
-                    if not price_match:
-                        continue
-
-                    raw_p = price_match.group(1)
-                    # Limpeza rigorosa do formato brasileiro (remove pontos de milhar e troca vírgula por ponto)
-                    clean_str = raw_p.replace('.', '').replace(',', '.')
-                    
-                    try:
-                        price = float(clean_str)
-                    except ValueError:
-                        continue
-
-                    # Filtro de segurança: Placas de vídeo ou hardware não custam menos que 20 reais
-                    if price < 20.0:
+                    price = self._extract_current_price(card)
+                    if price is None:
                         continue
 
                     ext_id = product_url.split("/produto/")[-1].split("/")[0] if "/produto/" in product_url else product_url.split("/")[-1]
@@ -119,7 +132,6 @@ class TerabyteScraper(BaseScraper):
                         continue
                     seen_ids.add(ext_id)
 
-                    # --- CORREÇÃO DE IMAGEM ROBUSTA ---
                     img_tag = card.find("img")
                     image_url = ""
                     if img_tag:
@@ -140,16 +152,16 @@ class TerabyteScraper(BaseScraper):
                             external_id=str(ext_id),
                             title=title,
                             price=price,
+                            currency="BRL",
                             platform=self.platform_name,
                             condition=ConditionEnum.NEW,
                             category=category,
                             location="Brasil",
                             product_url=product_url,
-                            image_url=image_url
+                            image_url=image_url,
                         )
                     )
 
-                # Critério de parada: se a página atual não adicionou novos itens, encerra o loop
                 if len(products) == initial_count:
                     print(f"[Terabyte CurlCffi] Nenhum produto novo encontrado na página {page_num}. Fim da paginação.")
                     break
